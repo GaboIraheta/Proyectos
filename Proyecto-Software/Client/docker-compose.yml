@@ -1,0 +1,32 @@
+name: aura-farmers-frontend
+
+# Levanta SOLO el frontend. Requiere el backend corriendo
+# (docker compose up -d en 1800-aura-farmers-proyecto4-backend): se une a su
+# red para llegar a la API por el nombre del contenedor.
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Se fija en el build (rewrite de /uploads), ver Dockerfile.
+        # Se lee de DOCKER_API_URL y no de API_URL para que el .env de
+        # desarrollo (http://localhost:3000/...) no la pise: desde el
+        # contenedor, localhost no es el backend.
+        API_URL: ${DOCKER_API_URL:-http://si_be_api:3000/api/v1}
+    container_name: af_web
+    restart: unless-stopped
+    environment:
+      API_URL: ${DOCKER_API_URL:-http://si_be_api:3000/api/v1}
+      REFRESH_TOKEN_EXPIRES_IN_DAYS: ${REFRESH_TOKEN_EXPIRES_IN_DAYS:-7}
+      PORT: 3001
+    ports:
+      - '${PORT:-3001}:3001'
+    networks:
+      - backend
+
+networks:
+  backend:
+    # Red que crea el compose del backend (proyecto `si-be-boilerplate`).
+    name: si-be-boilerplate_default
+    external: true

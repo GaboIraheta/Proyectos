@@ -1,0 +1,541 @@
+// Documentación: https://www.prisma.io/docs
+//
+// La URL de conexión NO vive acá: en Prisma 7 el CLI la lee desde
+// prisma.config.ts y el runtime la recibe vía driver adapter (PrismaPg),
+// configurado en src/prisma/prisma.service.ts.
+
+generator client {
+  provider = "prisma-client"
+
+  // `prisma-client-js` está deprecado. El generador nuevo exige un `output`
+  // explícito y genera dentro del proyecto en vez de node_modules.
+  // Tiene que caer dentro de src/ porque tsconfig.build.json compila
+  // únicamente ese directorio (rootDir: ./src, include: ["src"]).
+  output = "../src/generated/prisma"
+
+  // Query compiler en WASM: sin binario nativo de Rust, lo que permite usar
+  // imágenes Alpine sin instalar libssl.
+  engineType = "client"
+  runtime    = "nodejs"
+
+  // El proyecto es ESM puro ("type": "module" + moduleResolution nodenext),
+  // así que el cliente se genera como ESM y sus imports relativos llevan la
+  // extensión .js que tsc espera al emitir.
+  moduleFormat           = "esm"
+  generatedFileExtension = "ts"
+  importFileExtension    = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Rol {
+  ARRENDADOR
+  ARRENDATARIO
+}
+
+model Usuario {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Se guarda en minúsculas. La migración agrega los CHECK de largo (3 a 30) y
+  // de formato, que Prisma no puede expresar en el schema.
+  nombreUsuario String @unique @map("nombre_usuario") @db.VarChar(30)
+
+  email        String @unique
+  passwordHash String @map("password_hash")
+
+  // El default solo sirve para los usuarios que ya existían al migrar: el
+  // registro debe exigir siempre el rol de forma explícita (BE-0.1).
+  rol Rol @default(ARRENDATARIO) @map("rol")
+
+  isActive      Boolean  @default(true) @map("is_active")
+  creadoEn      DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+  actualizadoEn DateTime @updatedAt @map("actualizado_en") @db.Timestamptz(6)
+
+  refreshTokens      RefreshToken[]
+  notificaciones     Notificacion[]
+  bienes             Bien[]
+  reservas           Reserva[]
+  resenas            Resena[]
+  devoluciones       Devolucion[]
+  depositosResueltos Deposito[]
+
+  solicitudesVerificacion SolicitudVerificacion[]
+
+  conversacionesComoArrendador   Conversacion[] @relation("ConversacionArrendador")
+  conversacionesComoArrendatario Conversacion[] @relation("ConversacionArrendatario")
+  mensajesEnviados               Mensaje[]      @relation("MensajeRemitente")
+
+  @@map("Usuarios")
+}
+
+enum TipoBien {
+  PROPIEDAD
+  EQUIPO
+}
+
+enum UnidadCobro {
+  HORA
+  DIA
+  NOCHE
+  SEMANA
+}
+
+enum EstadoBien {
+  ACTIVA
+  INACTIVA
+}
+
+// Los CHECK de precio, depósito, capacidad y título están en la migración,
+// porque Prisma no puede expresarlos en el schema.
+model Bien {
+  id String @id @default(uuid()) @db.Uuid
+
+  arrendadorId String  @map("arrendador_id") @db.Uuid
+  arrendador   Usuario @relation(fields: [arrendadorId], references: [id])
+
+  politicaVerificacion PoliticaVerificacionBien?
+
+  tipo                TipoBien
+  categoria           String      @db.VarChar(50)
+  titulo              String      @db.VarChar(100)
+  descripcion         String      @db.VarChar(2000)
+  precio              Decimal     @db.Decimal(12, 2)
+  unidadCobro         UnidadCobro @map("unidad_cobro")
+  deposito            Decimal     @default(0) @db.Decimal(12, 2)
+  capacidad           Int?
+  condiciones         String?     @db.VarChar(1000)
+  departamento        String      @db.VarChar(50)
+  municipio           String      @db.VarChar(80)
+  direccionReferencia String?     @map("direccion_referencia") @db.VarChar(200)
+  estado              EstadoBien  @default(ACTIVA)
+  creadoEn            DateTime    @default(now()) @map("creado_en") @db.Timestamptz(6)
+  actualizadoEn       DateTime    @updatedAt @map("actualizado_en") @db.Timestamptz(6)
+
+  // Columna generada (título y descripción); la crea la migración busqueda_bienes.
+  busqueda Unsupported("tsvector")? @default(dbgenerated("(setweight(to_tsvector('spanish'::regconfig, f_unaccent((titulo)::text)), 'A'::\"char\") || setweight(to_tsvector('spanish'::regconfig, f_unaccent((descripcion)::text)), 'B'::\"char\"))"))
+
+  fotos    FotoBien[]
+  reservas Reserva[]
+  bloqueos BloqueoFecha[]
+
+  conversaciones Conversacion[]
+
+  @@index([busqueda], map: "idx_bienes_busqueda", type: Gin)
+  @@map("Bienes")
+}
+
+// La migración agrega un índice único parcial: una sola foto principal por bien.
+model FotoBien {
+  id String @id @default(uuid()) @db.Uuid
+
+  bienId String @map("bien_id") @db.Uuid
+  bien   Bien   @relation(fields: [bienId], references: [id], onDelete: Cascade)
+
+  url         String   @db.VarChar(500)
+  orden       Int      @db.SmallInt
+  esPrincipal Boolean  @default(false) @map("es_principal")
+  creadoEn    DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  @@unique([bienId, orden])
+  @@map("FotosBien")
+}
+
+// Un bien sin registro se trata como soloVerificados = false.
+model PoliticaVerificacionBien {
+  // Decisión técnica: DB-19.1 no define qué pasa al borrar un bien. Se usa
+  // Cascade porque la política no tiene sentido sin su bien, igual que FotoBien.
+  bienId String @id @map("bien_id") @db.Uuid
+  bien   Bien   @relation(fields: [bienId], references: [id], onDelete: Cascade)
+
+  soloVerificados Boolean  @default(false) @map("solo_verificados")
+  actualizadoEn   DateTime @updatedAt @map("actualizado_en") @db.Timestamptz(6)
+
+  @@map("PoliticasVerificacionBien")
+}
+
+enum EstadoReserva {
+  EN_COLA
+  CONFIRMADA
+  RECHAZADA
+  EN_CURSO
+  FINALIZADA
+  CANCELADA
+}
+
+// Una solicitud de reserva es una Reserva en estado EN_COLA (misma tabla).
+// Las fechas son días completos y el rango es inclusivo: fechaInicio y fechaFin
+// son ambos días ocupados. La migración agrega el CHECK fechaFin >= fechaInicio y
+// una restricción de exclusión de PostgreSQL (GiST) que impide solapar reservas
+// CONFIRMADA, EN_CURSO o FINALIZADA del mismo bien; EN_COLA, RECHAZADA y
+// CANCELADA pueden solaparse. Prisma no puede expresarla en el schema.
+model Reserva {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Decisión técnica: DB-5.1 no define qué pasa al borrar un bien o un usuario.
+  // Se usa Restrict porque las reservas son historial y no se borran en esta
+  // entrega.
+  bienId String @map("bien_id") @db.Uuid
+  bien   Bien   @relation(fields: [bienId], references: [id], onDelete: Restrict)
+
+  arrendatarioId String  @map("arrendatario_id") @db.Uuid
+  arrendatario   Usuario @relation(fields: [arrendatarioId], references: [id], onDelete: Restrict)
+
+  fechaInicio DateTime @map("fecha_inicio") @db.Date
+  fechaFin    DateTime @map("fecha_fin") @db.Date
+
+  estado EstadoReserva @default(EN_COLA)
+
+  // Código del motivo cuando la reserva queda RECHAZADA (FECHAS_NO_DISPONIBLES,
+  // VERIFICACION_REQUERIDA o ERROR_DE_PROCESAMIENTO).
+  motivoResolucion String?   @map("motivo_resolucion") @db.VarChar(200)
+  creadaEn         DateTime  @default(now()) @map("creada_en") @db.Timestamptz(6)
+  procesadaEn      DateTime? @map("procesada_en") @db.Timestamptz(6)
+
+  conversaciones Conversacion[]
+
+  // Se llena al registrar la devolución o en el cierre automático por plazo
+  // vencido; cierreAutomatico distingue ese segundo caso.
+  finalizadaEn     DateTime? @map("finalizada_en") @db.Timestamptz(6)
+  cierreAutomatico Boolean   @default(false) @map("cierre_automatico")
+
+  devolucion Devolucion?
+  deposito   Deposito?
+  pagos      Pago[]
+  resenas    Resena[]
+
+  // Consulta de disponibilidad de un bien por rango de fechas (H5).
+  @@index([bienId, fechaInicio])
+  // Tasa de ocupación: reservas de un bien, por estado, que cruzan un periodo (H24).
+  @@index([bienId, estado, fechaInicio, fechaFin])
+  @@map("Reservas")
+}
+
+// Días que el arrendador marca como no disponibles. Mismo rango inclusivo que
+// Reserva; la migración agrega el CHECK fechaFin >= fechaInicio.
+model BloqueoFecha {
+  id String @id @default(uuid()) @db.Uuid
+
+  bienId String @map("bien_id") @db.Uuid
+  bien   Bien   @relation(fields: [bienId], references: [id], onDelete: Cascade)
+
+  fechaInicio DateTime @map("fecha_inicio") @db.Date
+  fechaFin    DateTime @map("fecha_fin") @db.Date
+  creadoEn    DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  @@index([bienId, fechaInicio])
+  // Tasa de ocupación: bloqueos de un bien que cruzan un periodo (H24).
+  @@index([bienId, fechaInicio, fechaFin])
+  @@map("BloqueosFecha")
+}
+
+enum ModalidadPago {
+  TARJETA
+  TRANSFERENCIA_BANCARIA
+}
+
+enum EstadoPago {
+  PENDIENTE
+  SIMULADO_EXITOSO
+  SIMULADO_RECHAZADO
+}
+
+// Pago simulado de una reserva. Un rechazo deja el cobro pendiente y el intento
+// siguiente es un registro nuevo, así que una reserva puede tener varios pagos,
+// pero solo uno SIMULADO_EXITOSO. La migración agrega lo que Prisma no puede
+// expresar: los CHECK de importes no negativos y el índice único parcial
+// Pagos_un_exitoso_por_reserva_key. Nunca se guarda el número de tarjeta ni el
+// CVV: de la tarjeta solo se conservan los últimos cuatro dígitos.
+model Pago {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Decisión técnica: DB-8.1 no define qué pasa al borrar una reserva. Se usa
+  // Restrict porque los pagos son historial y no se borran en esta entrega.
+  reservaId String  @map("reserva_id") @db.Uuid
+  reserva   Reserva @relation(fields: [reservaId], references: [id], onDelete: Restrict)
+
+  modalidad       ModalidadPago
+  importeAlquiler Decimal       @map("importe_alquiler") @db.Decimal(12, 2)
+  importeDeposito Decimal       @map("importe_deposito") @db.Decimal(12, 2)
+  total           Decimal       @db.Decimal(12, 2)
+
+  estado    EstadoPago @default(PENDIENTE)
+  fechaHora DateTime   @default(now()) @map("fecha_hora") @db.Timestamptz(6)
+
+  // Solo se asigna cuando el pago queda SIMULADO_EXITOSO.
+  comprobanteId String? @unique @map("comprobante_id") @db.Uuid
+
+  referenciaSimulada String? @map("referencia_simulada") @db.VarChar(20)
+  ultimosCuatro      String? @map("ultimos_cuatro") @db.Char(4)
+  motivoRechazo      String? @map("motivo_rechazo") @db.VarChar(200)
+
+  creadoEn      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  actualizadoEn DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([reservaId])
+  @@map("Pagos")
+}
+
+enum TipoResena {
+  BIEN
+  ARRENDADOR
+  ARRENDATARIO
+}
+
+// Una reseña no se edita ni se borra. El CHECK de puntuación de 1 a 5 está en la
+// migración, porque Prisma no puede expresarlo en el schema.
+model Resena {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Decisión técnica: DB-15.1 no define qué pasa al borrar una reserva o un
+  // usuario. Se usa Restrict porque las reseñas no se eliminan.
+  reservaId String  @map("reserva_id") @db.Uuid
+  reserva   Reserva @relation(fields: [reservaId], references: [id], onDelete: Restrict)
+
+  autorId String  @map("autor_id") @db.Uuid
+  autor   Usuario @relation(fields: [autorId], references: [id], onDelete: Restrict)
+
+  tipo       TipoResena
+  puntuacion Int
+  comentario String?    @db.VarChar(500)
+  creadaEn   DateTime   @default(now()) @map("creada_en") @db.Timestamptz(6)
+
+  @@unique([reservaId, tipo])
+  @@index([reservaId])
+  @@map("Resenas")
+}
+
+enum EstadoFinalBien {
+  BUEN_ESTADO
+  DANADO
+  INCOMPLETO
+}
+
+// Devolución del bien al terminar el alquiler: una reserva tiene como máximo una
+// (reservaId es único). El registro es de auditoría y no se borra ni se edita
+// desde la aplicación; registradoPorId y creadoEn dejan constancia de quién y
+// cuándo la registró.
+model Devolucion {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Decisión técnica: DB-10.1 pide conservar el registro sin borrado físico, pero
+  // no define qué pasa al borrar la reserva o el usuario. Se usa Restrict para
+  // que ninguno de los dos pueda borrarse mientras exista la devolución.
+  reservaId String  @unique @map("reserva_id") @db.Uuid
+  reserva   Reserva @relation(fields: [reservaId], references: [id], onDelete: Restrict)
+
+  registradoPorId String  @map("registrado_por") @db.Uuid
+  registradoPor   Usuario @relation(fields: [registradoPorId], references: [id], onDelete: Restrict)
+
+  fechaDevolucion DateTime        @map("fecha_devolucion") @db.Timestamptz(6)
+  estadoFinalBien EstadoFinalBien @map("estado_final_bien")
+  observaciones   String?         @db.VarChar(500)
+
+  creadoEn      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  actualizadoEn DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("Devoluciones")
+}
+
+enum EstadoDeposito {
+  PENDIENTE
+  LIBERADO
+  RETENIDO
+  PARCIALMENTE_RETENIDO
+}
+
+// Depósito de garantía de una reserva: como máximo uno por reserva (reservaId es
+// único). Nace PENDIENTE con los importes retenido y liberado en 0, y al
+// resolverse reparte importeOriginal entre ambos. La migración agrega lo que
+// Prisma no puede expresar: los CHECK de importes no negativos y de que
+// importeRetenido + importeLiberado no supere importeOriginal.
+// resueltoPorId es nulo mientras está PENDIENTE y cuando lo resuelve el sistema
+// (resolucionAutomatica = true). plazoResolucion lo llena BE-10.1 y la liberación
+// automática la aplica BE-10.2.
+model Deposito {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Decisión técnica: DB-11.1 no define qué pasa al borrar la reserva o el
+  // usuario. Se usa Restrict porque el depósito es un registro de auditoría
+  // que no se borra.
+  reservaId String  @unique @map("reserva_id") @db.Uuid
+  reserva   Reserva @relation(fields: [reservaId], references: [id], onDelete: Restrict)
+
+  resueltoPorId String?  @map("resuelto_por") @db.Uuid
+  resueltoPor   Usuario? @relation(fields: [resueltoPorId], references: [id], onDelete: Restrict)
+
+  importeOriginal Decimal @map("importe_original") @db.Decimal(12, 2)
+  importeRetenido Decimal @default(0) @map("importe_retenido") @db.Decimal(12, 2)
+  importeLiberado Decimal @default(0) @map("importe_liberado") @db.Decimal(12, 2)
+
+  estado        EstadoDeposito @default(PENDIENTE)
+  justificacion String?        @db.VarChar(500)
+
+  fechaResolucion      DateTime? @map("fecha_resolucion") @db.Timestamptz(6)
+  resolucionAutomatica Boolean   @default(false) @map("resolucion_automatica")
+  plazoResolucion      DateTime? @map("plazo_resolucion") @db.Timestamptz(6)
+
+  creadoEn      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  actualizadoEn DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("Depositos")
+}
+
+model RefreshToken {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Se guarda el SHA-256 del token, nunca el token en claro: si se filtra la
+  // base, los refresh tokens emitidos no son utilizables.
+  tokenHash String @unique @map("token_hash")
+
+  userId String  @map("user_id") @db.Uuid
+  user   Usuario @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  expiraEn   DateTime  @map("expira_en")
+  revocadoEn DateTime? @map("revocado_en")
+  creadoEn   DateTime  @default(now()) @map("creado_en")
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+enum ModuloOrigen {
+  RESERVAS
+  PAGOS
+  MENSAJERIA
+  RESENAS
+  VERIFICACION
+}
+
+enum EstadoNotificacion {
+  NO_LEIDA
+  LEIDA
+}
+
+// El CHECK de referencia completa está en la migración, porque Prisma no puede
+// expresarlo en el schema.
+model Notificacion {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Decisión técnica: DB-20.1 no define qué pasa al borrar un usuario. Se usa
+  // Restrict porque los avisos no se eliminan en esta entrega.
+  destinatarioId String  @map("destinatario_id") @db.Uuid
+  destinatario   Usuario @relation(fields: [destinatarioId], references: [id], onDelete: Restrict)
+
+  moduloOrigen   ModuloOrigen       @map("modulo_origen")
+  titulo         String             @db.VarChar(100)
+  mensaje        String             @db.VarChar(300)
+  tipoReferencia String?            @map("tipo_referencia") @db.VarChar(40)
+  referenciaId   String?            @map("referencia_id") @db.VarChar(36)
+  estado         EstadoNotificacion @default(NO_LEIDA)
+  creadaEn       DateTime           @default(now()) @map("creada_en") @db.Timestamptz(6)
+  leidaEn        DateTime?          @map("leida_en") @db.Timestamptz(6)
+  updatedAt      DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  // Solo actúa cuando hay referencia: PostgreSQL trata los NULL como distintos,
+  // así que los avisos sin referencia no se deduplican. El nombre se fija porque
+  // el automático supera los 63 caracteres que admite PostgreSQL.
+  @@unique([destinatarioId, tipoReferencia, referenciaId], map: "Notificaciones_referencia_key")
+  @@index([destinatarioId, estado, creadaEn(sort: Desc)])
+  @@map("Notificaciones")
+}
+
+model Conversacion {
+  id String @id @default(uuid()) @db.Uuid
+
+  bienId String @map("bien_id") @db.Uuid
+  bien   Bien   @relation(fields: [bienId], references: [id], onDelete: Restrict)
+
+  reservaId String?  @map("reserva_id") @db.Uuid
+  reserva   Reserva? @relation(fields: [reservaId], references: [id], onDelete: Restrict)
+
+  arrendadorId String  @map("arrendador_id") @db.Uuid
+  arrendador   Usuario @relation("ConversacionArrendador", fields: [arrendadorId], references: [id], onDelete: Restrict)
+
+  arrendatarioId String  @map("arrendatario_id") @db.Uuid
+  arrendatario   Usuario @relation("ConversacionArrendatario", fields: [arrendatarioId], references: [id], onDelete: Restrict)
+
+  creadaEn DateTime @default(now()) @map("creada_en") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  mensajes Mensaje[]
+
+  @@unique([reservaId], map: "Conversaciones_reserva_id_key")
+  @@index([bienId])
+  @@index([arrendadorId])
+  @@index([arrendatarioId])
+  @@map("Conversaciones")
+}
+
+// El CHECK de contenido no vacío se define en migration.sql.
+model Mensaje {
+  id String @id @default(uuid()) @db.Uuid
+
+  conversacionId String       @map("conversacion_id") @db.Uuid
+  conversacion   Conversacion @relation(fields: [conversacionId], references: [id], onDelete: Restrict)
+
+  remitenteId String  @map("remitente_id") @db.Uuid
+  remitente   Usuario @relation("MensajeRemitente", fields: [remitenteId], references: [id], onDelete: Restrict)
+
+  contenido String @db.VarChar(1000)
+
+  creadoEn DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  @@index([conversacionId, creadoEn, id])
+  @@index([remitenteId])
+  @@map("Mensajes")
+}
+
+enum EstadoSolicitudVerificacion {
+  EN_REVISION
+  APROBADA
+  RECHAZADA
+}
+
+// Una solicitud por cada documento enviado. El estado de verificación del usuario
+// no se guarda: se deriva de su solicitud más reciente (APROBADA = Verificado,
+// RECHAZADA = Rechazado, EN_REVISION = En revisión, sin solicitudes = No
+// verificado). La migración agrega el índice único parcial
+// solicitud_una_en_revision, que impide más de una solicitud EN_REVISION por
+// usuario y que Prisma no puede expresar en el schema. No hay revisor: la
+// revisión la hace el sistema (H18).
+model SolicitudVerificacion {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Decisión técnica: DB-17.1 no define qué pasa al borrar un usuario. Se usa
+  // Restrict porque las solicitudes son historial y no se borran en esta entrega.
+  usuarioId String  @map("usuario_id") @db.Uuid
+  usuario   Usuario @relation(fields: [usuarioId], references: [id], onDelete: Restrict)
+
+  estado EstadoSolicitudVerificacion @default(EN_REVISION)
+
+  // Motivo del rechazo; solo se llena cuando la solicitud queda RECHAZADA.
+  motivo     String?   @db.VarChar(200)
+  revisadoEn DateTime? @map("revisado_en") @db.Timestamptz(6)
+  creadaEn   DateTime  @default(now()) @map("creada_en") @db.Timestamptz(6)
+
+  documento DocumentoVerificacion?
+
+  // Búsqueda de la solicitud más reciente de un usuario (estado visible).
+  @@index([usuarioId, creadaEn(sort: Desc)])
+  @@map("SolicitudesVerificacion")
+}
+
+// El binario vive aparte para no cargarlo al listar solicitudes. La migración
+// agrega el CHECK tamano_bytes <= 5242880 (5 MB), que Prisma no puede expresar.
+model DocumentoVerificacion {
+  id String @id @default(uuid()) @db.Uuid
+
+  // El documento pertenece a su solicitud: si se borra la solicitud, se borra
+  // con ella. @unique garantiza un documento por solicitud.
+  solicitudId String                @unique @map("solicitud_id") @db.Uuid
+  solicitud   SolicitudVerificacion @relation(fields: [solicitudId], references: [id], onDelete: Cascade)
+
+  nombreArchivo String @map("nombre_archivo") @db.VarChar(255)
+  contenido     Bytes
+  mimeType      String @map("mime_type") @db.VarChar(100)
+  tamanoBytes   Int    @map("tamano_bytes")
+
+  @@map("DocumentosVerificacion")
+}

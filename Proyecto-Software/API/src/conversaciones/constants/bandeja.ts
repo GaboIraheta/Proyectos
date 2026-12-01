@@ -1,0 +1,1 @@
+export const CONVERSACIONES_POR_PAGINA = 20;
